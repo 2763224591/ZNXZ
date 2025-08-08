@@ -9,7 +9,7 @@ import os
 from fastapi import FastAPI, HTTPException
 from starlette.responses import FileResponse
 from pydantic import BaseModel
-
+import asyncio
 import uvicorn
 
 # 大模型接入
@@ -28,21 +28,19 @@ from QueryProcessor import QueryProcessor
 # 9. 主系统类
 # ================================
 class SoftwareEngineeringAssistant:
-    """软件工程课程小助手主系统"""
-
-    def __init__(self, llm, neo4j_settings: dict = None):
-        # 创建配置管理器并注入Neo4j设置
-        self.config = SystemConfig(neo4j_settings)
-        self.db_manager = DatabaseManager(self.config)
-        self.kb_manager = KnowledgeBaseManager(self.config, self.db_manager, llm)
-        self.query_processor = QueryProcessor(self.db_manager, llm)
-
+    def __init__(self):
+        sys = SystemConfig()
+        # 大模型初始化
+        llm_api = LlmApi(sys)
+        self.db_manager = DatabaseManager(sys, llm_api)   # <-- 传 llm 以便异步 embedding
+        self.kb_manager = KnowledgeBaseManager(self.db_manager, llm_api)
+        self.query_processor = QueryProcessor(self.db_manager, llm_api)
         print(f"软件工程课程小助手初始化完成")
 
-    def update_knowledge_base(self, paths: List[str]) -> Dict[str, Any]:
-        """更新知识库接口"""
+    async def update_knowledge_base(self, paths: List[str]) -> Dict[str, Any]:
+        """异步更新知识库接口"""
         print("开始更新知识库...")
-        results = self.kb_manager.sync_knowledge_base(paths)
+        results = await self.kb_manager.sync_knowledge_base(paths)
         return results
 
     def ask(self, question: str, chat_history: Optional[List[Tuple[str, str]]] = None) -> str:
@@ -69,40 +67,20 @@ class SoftwareEngineeringAssistant:
                 "database_status": db_status,
                 "document_count": doc_count,
                 "entity_count": entity_count,
-                "file_count": file_count,
-                "course": "软件工程"
+                "file_count": file_count
             }
         except Exception as e:
             return {
-                "database_status": f"错误: {e}",
-                "document_count": 0,
-                "entity_count": 0,
-                "file_count": 0,
-                "course": "软件工程"
+                "database_status": f"错误: {e}"
             }
 
 
 # ================================
 # 初始化与环境配置
 # ================================
-def get_neo4j_settings():
-    """从环境变量获取Neo4j配置"""
-    return {
-        "url": os.getenv("NEO4J_URL", "bolt://localhost:7687"),
-        "username": os.getenv("NEO4J_USERNAME", "neo4j"),
-        "password": os.getenv("NEO4J_PASSWORD", "12345678")
-    }
-
 # Press the green button in the gutter to run the script.
-llm_api = LlmApi()
-print("=== 使用统一的LlmApi API ===")
-
-# 从环境变量获取Neo4j配置
-Neo4jSetting = get_neo4j_settings()
-print(f"Neo4j配置: {Neo4jSetting['url']}")
-
-# 初始化时传入配置
-assistant = SoftwareEngineeringAssistant(llm_api, Neo4jSetting)
+# 初始化
+assistant = SoftwareEngineeringAssistant()
 
 # 等待数据库连接
 max_retries = 30
@@ -137,20 +115,15 @@ status_lock = threading.Lock()
 
 
 def run_knowledge_base_update():
-    """在后台线程中运行的知识库更新函数"""
     global update_task_status
     try:
-        # 调用实际的更新逻辑
-        results = assistant.update_knowledge_base(["course_data/"])
-
-        # 线程安全地更新状态
+        results = asyncio.run(assistant.update_knowledge_base(["course_data/"]))
         with status_lock:
             update_task_status["status"] = "finished"
             update_task_status["result"] = results
             print("知识库更新成功完成。")
 
     except Exception as e:
-        # 线程安全地更新状态
         with status_lock:
             update_task_status["status"] = "error"
             update_task_status["result"] = {"error": str(e)}

@@ -1,5 +1,8 @@
 from langchain_community.graphs.graph_document import GraphDocument, Node, Relationship
-import json
+import re
+from tqdm.asyncio import tqdm_asyncio
+
+
 # ================================
 # 2. 图转换器类
 # ================================
@@ -8,178 +11,217 @@ class GraphTransformer:
 
     def __init__(self, llm_api):
         self.llm = llm_api
-    def _extract_graph_data(self, doc, llm):
-        """根据文件类型选择模板提取实体和关系"""
-        # 从元数据获取文件路径
-        file_path = doc.metadata.get("source")
-        print(file_path)
-        # 根据文件后缀选择模板
-        if file_path.endswith(".json"):
-            prompt = f"""请从软件工程练习题json文档中提取实体和关系：
-    文档元数据：{doc.metadata}
-    文档内容：{doc.page_content}
-    返回JSON格式：
-    {{
-        "entities": [
-            {{"name": "实体值","type": "实体类型"}},
-            ...
-        ],
-        "relationships": [
-            {{"source": "源实体","target": "目标实体","type": "关系类型"}},
-            ...
+        self.embedding = llm_api  # 你的 Text2VecEmbedding 实例
+
+    async def _extract_graph_data(self, doc):
+        """异步 LLM 调用"""
+        tuple_delimiter = "|TUPLE|"
+        record_delimiter = "|RECORD|"
+        completion_delimiter = "|END|"
+        entity_types = "ORGANIZATION,PERSON,GEO,CONCEPT,PROCESS"
+        extract_prompt = f"""
+        -目标-
+        给定与当前活动可能相关的文本文档及实体类型列表，从文本中识别所有对应类型的实体及其相互关系。
+
+        -步骤-
+        1. 识别所有实体。对每个实体提取：
+        - entity_name: 实体名称（中文，不可翻译的姓名代号等使用英文大写）
+        - entity_type: 实体类型（从[{entity_types}]中选择）
+        - entity_description: 实体属性与行为的完整描述
+        格式：("entity"{tuple_delimiter}<entity_name>{tuple_delimiter}<entity_type>{tuple_delimiter}<entity_description>)
+
+        2. 基于步骤1识别存在明确关联的实体对(source_entity, target_entity)，为每对关系提取：
+        - source_entity: 源实体名称（与步骤1一致）
+        - target_entity: 目标实体名称（与步骤1一致）
+        - relationship_description: 关系说明
+        - relationship_strength: 关系强度数值（0-10分）
+        格式：("relationship"{tuple_delimiter}<source_entity>{tuple_delimiter}<target_entity>{tuple_delimiter}<relationship_description>{tuple_delimiter}<relationship_strength>)
+
+        3. 以中文输出由步骤1-2提取的所有实体和关系，使用**{record_delimiter}**作为分隔符
+
+        4. 完成后输出{completion_delimiter}
+
+        ######################
+        -示例-
+        ######################
+        实体类型: ORGANIZATION,PERSON
+        文本: TechCorp公司CEO张伟将于下周发布新产品，市场部预计销量将超过百万。
+
+        输出:
+        ("entity"{tuple_delimiter}TECHCORP{tuple_delimiter}ORGANIZATION{tuple_delimiter}发布新产品的科技公司)
+        {record_delimiter}
+        ("entity"{tuple_delimiter}张伟{tuple_delimiter}PERSON{tuple_delimiter}TechCorp公司的首席执行官)
+        {record_delimiter}
+        ("entity"{tuple_delimiter}市场部{tuple_delimiter}ORGANIZATION{tuple_delimiter}TechCorp的市场部门，负责预测产品销量)
+        {record_delimiter}
+        ("relationship"{tuple_delimiter}张伟{tuple_delimiter}TECHCORP{tuple_delimiter}张伟是TechCorp的CEO{tuple_delimiter}9)
+        {record_delimiter}
+        ("relationship"{tuple_delimiter}市场部{tuple_delimiter}TECHCORP{tuple_delimiter}市场部是TechCorp的组织部门{tuple_delimiter}8)
+        {completion_delimiter}
+        ######################
+        -真实数据-
+        ######################
+        实体类型: {entity_types}
+        文本: {doc.page_content}
+        ######################
+        输出:"""
+        continue_prompt = "在上次提取中遗漏了许多实体。使用相同的格式将它们添加到下面：\n"
+        loop_prompt = "似乎仍然遗漏了一些实体。是否仍有实体需要添加，你只能回答 YES | NO。\n"
+        response = await self.llm.chat_async(extract_prompt)
+        # 提取所有 ("entity"...) 和 ("relationship"...)
+        history = [
+            {"role": "system", "content": self.llm.role},
+            {"role": "user", "content": extract_prompt},
+            {"role": "assistant", "content": response}
         ]
-    }}
-    提取规则
-    1. 实体类型：只能使用以下预设类型：
-       - `题目库`: 表示题目所属的题库分类
-       - `题目编号`: 题目的顺序编号
-       - `题目ID`: 题目的唯一标识符
-       - `题目类型`: 题目的答题形式
-       - `难度等级`: 题目的难易程度
-       - `题目内容`: 题目本身的文本描述
-       - `题目选项`: 选择题的选项，附带内容
-       - `标准答案`: 题目的正确答案
-       - `答案解释`: 对答案的解析说明
-       - `相关标签`: 题目的关键词标签
-    2. 关系类型：只能使用以下预设关系：
-       - `编号`: 题目的编号或者ID是某个实体
-       - `归属于`: 题目内容归属于题目库
-       - `对应答案`: 题目内容对应标准答案
-       - `有解释`: 标准答案有解释说明
-       - `有关联`: 题目和相关标签知识有关联
-       - `属于类型`: 题目属于某种题型
-       - `难度为`: 题目被标记为某个难度
-       - `选项为`: 题目为选择题，它的选项为某些实体
-    3. 格式要求：
-       - 只提取文档中明确存在的实体和关系
-       - 不要添加任何文档中不存在的信息
-       - 实体属性值必须完全复制文档原文
-    """
-        elif file_path.endswith(".xml"):
-            prompt = f"""请从UML流程模型xml文档中提取实体和关系：
-    文档元数据：{doc.metadata}
-    文档内容：{doc.page_content}
-    返回JSON格式：
-    {{
-        "entities": [
-            {{"name": "阶段名称", "type": "阶段ID"}},
-            {{"name": "描述内容", "type": "描述"}},
-            {{"name": "模型名称", "type": "描述"}},
-        ],
-        "relationships": [
-            {{"source": "源实体", "target": "目标实体", "type": "触发条件"}}
-        ]
-    }}
-        提取规则
-    1. 实体类型（只能使用以下预设类型）：
-    - `模型名称`: 这些实体和关系总属于哪个模型
-    - `阶段名称`: 流程中的步骤名称
-    - `阶段ID`: 阶段的唯一标识符
-    - `描述`: 阶段的详细说明
-    - `主要产出`: 阶段的核心输出物
-    
 
-    2. 关系类型（只能使用以下预设关系）：
-    - `包含`: 阶段所属的模型 → 阶段ID
-    - `有描述`: 阶段ID → 描述
-    - `有产出`: 阶段ID → 主要产出
-    - `连接`: 源阶段ID → 目标阶段ID
-    - `触发条件`: 连接关系 → 条件文本
-
-    3. 格式要求：
-    - 实体属性值必须完全复制文档原文
-    - 不要添加文档中不存在的信息
-    """
-        else:
-            prompt = f"""请从软件工程文档中提取实体和关系：
-    文档元数据：{doc.metadata}
-    文档内容：{doc.page_content}
-    返回JSON格式：
-    {{
-        "entities": [
-            {{"name": "实体名称", "type": "实体类型"}},
-            ...
-        ],
-        "relationships": [
-            {{"source": "源实体", "target": "目标实体", "type": "关系类型"}},
-            ...
-        ]
-    }}
-
-    实体类型为任何与软件工程以及课程学习相关的类型，包括：概念、方法、技术、工具、过程、阶段、角色、文档、标准、模式、原则、作业等；
-    关系类型为任何与软件工程以及课程学习相关的类型，包括：包含、依赖、实现、使用、产生、遵循、属于、关联、继承、组成、应用等。
-    """
-        try:
-            response = llm.znxz(prompt)
-            # 解析JSON响应
-            import re
-            json_match = re.search(r'\{.*\}', response, re.DOTALL)
-            if json_match:
-                data = json.loads(json_match.group())
-                return data.get('entities', []), data.get('relationships', [])
-        except Exception as e:
-            print(f"解析LLM响应失败: {e}")
-        return [], []
-    def convert_to_graph_documents(self, documents):
-        """转换文档为图文档格式"""
-        graph_documents = []
-        print(f"开始转换 {len(documents)} 个文档为知识图谱...")
-
-        for i, doc in enumerate(documents):
-            try:
-                print(f"正在处理第{i+1}个...")
-                # 使用LLM提取结构化信息
-                entities, relationships = self._extract_graph_data(doc, self.llm)
-
-                # 创建节点
-                nodes = [Node(id=entity["name"], type=entity["type"]) for entity in entities]
-
-                # 创建关系
-                relations = []
-                for rel in relationships:
-                    source_node = Node(id=rel["source"], type="Entity")
-                    target_node = Node(id=rel["target"], type="Entity")
-                    relations.append(Relationship(
-                        source=source_node,
-                        target=target_node,
-                        type=rel["type"]
-                    ))
-
-                # 创建图文档
-                graph_doc = GraphDocument(
-                    nodes=nodes,
-                    relationships=relations,
-                    source=doc
-                )
-                graph_documents.append(graph_doc)
-
-            except Exception as e:
-                print(f"处理第{i + 1}个文档时出错: {e}")
-                # 创建空的图文档作为回退
-                graph_doc = GraphDocument(nodes=[], relationships=[], source=doc)
-                graph_documents.append(graph_doc)
-
-        print(f"转换完成，共处理 {len(graph_documents)} 个文档")
-        return graph_documents
-    def _fallback_conversion(self, documents):
-        """回退转换方法"""
-        graph_documents = []
-        for doc in documents:
-            graph_doc = SimpleGraphDocument(
-                source_document=doc,
-                entities=[],
-                relationships=[]
+        # 3) 循环最多3次
+        for i in range(3):
+            # LOOP 判断是否继续
+            if_loop_result = await self.llm.chat_async(
+                loop_prompt,
+                history=history
             )
-            graph_documents.append(graph_doc)
-        return graph_documents
+            if_loop_result = if_loop_result.strip().lower()
+            if "no" in if_loop_result:
+                break
+            # CONTINUE
+            glean_result = await self.llm.chat_async(
+                continue_prompt,
+                history=history  # 如果 chat_async 支持传 messages 则直接传
+            )
+            response += glean_result
+            history.append({"role": "user", "content": continue_prompt})
+            history.append({"role": "assistant", "content": glean_result})
 
-class SimpleGraphDocument:
-    """简化的图文档类"""
+        # 1) 去掉所有 <think> ... </think>
+        record = re.sub(r"<think>.*?</think>", "", response, flags=re.DOTALL)
 
-    def __init__(self, source_document, entities, relationships):
-        self.source = source_document
-        self.entities = entities
-        self.relationships = relationships
-        self.page_content = source_document.page_content
-        self.metadata = source_document.metadata
+        # 2) 去掉 |END|
+        record = record.replace(completion_delimiter, "").strip()
 
+        # 3) 按 RECORD 拆分
+        chunks = record.split(record_delimiter)
+
+        entities, relationships = [], []
+
+        for chunk in chunks:
+            line = chunk.strip()
+            if not line:
+                continue
+
+            if line.startswith("(") and line.endswith(")"):
+                line = line[1:-1]
+
+            fields = [f.strip().strip('"').strip("'") for f in line.split(tuple_delimiter)]
+
+            if not fields or len(fields) < 4:
+                continue
+
+            if fields[0].lower() == "entity":
+                entities.append({
+                    "name": fields[1],
+                    "type": fields[2],
+                    "description": fields[3]
+                })
+            elif fields[0].lower() == "relationship":
+                relationships.append({
+                    "source": fields[1],
+                    "target": fields[2],
+                    "description": fields[3],
+                    "strength": fields[4]
+                })
+        return entities, relationships
+
+    async def _process_single_doc(self, doc):
+        """单文档处理"""
+        current_chunk_id = doc.metadata.get("chunk_id")
+        if not current_chunk_id:
+            print(f"警告: 文档块缺少 'chunk_id' 元数据，将使用 'UNKNOWN_CHUNK_ID' 作为来源。")
+            current_chunk_id = "UNKNOWN_CHUNK_ID"
+        entities, relationships = await self._extract_graph_data(doc)
+        # 给实体生成 embedding
+        for e in entities:
+            text = f"{e['name']} {e.get('description', '')}"
+            e["embedding"] = await self.embedding.embed_one_async(text)
+
+        # 关系同理
+        for r in relationships:
+            text = f"{r['source']} {r['target']} {r.get('description', '')}"
+            r["embedding"] = await self.embedding.embed_one_async(text)
+
+        nodes = [
+            Node(
+                id=e["name"],
+                type=e["type"],
+                properties={
+                    "description": e.get("description", ""),
+                    "embedding": e["embedding"],
+                    "sources": [current_chunk_id]
+                }
+            )
+            for e in entities
+        ]
+        node_map = {n.id: n for n in nodes}
+        relations = [
+            Relationship(
+                source=node_map.get(r["source"], Node(id=r["source"])),
+                target=node_map.get(r["target"], Node(id=r["target"])),
+                type="RELATION",
+                properties={
+                    "description": r.get("description", ""),
+                    "strength": r.get("strength", ""),
+                    "embedding": r["embedding"],
+                    "sources": [current_chunk_id]
+                }
+            )
+            for r in relationships
+        ]
+        return GraphDocument(
+            nodes=nodes,
+            relationships=relations,
+            source=doc
+        )
+
+    async def convert_to_graph_documents(self, documents):
+        print(f"开始转换 {len(documents)} 个文档为知识图谱...")
+        tasks = [
+            self._process_single_doc(doc)
+            for doc in documents
+        ]
+        results = await tqdm_asyncio.gather(*tasks)
+        return results
+
+# 测试部分
+if __name__ == "__main__":
+    import asyncio
+    from llm_api import LlmApi
+    from SystemConfig import SystemConfig
+    async def main():
+        # 初始化 LLM API
+        sys = SystemConfig()
+        llm_api = LlmApi(sys)
+
+        # 初始化转换器
+        transformer = GraphTransformer(llm_api)
+
+        # 测试文档
+        documents = [
+            "TechCorp公司CEO张伟将于下周发布新产品，市场部预计销量将超过百万。",
+            "上海是中国重要的经济中心，吸引了许多外国公司设立总部。"
+        ]
+
+        # 转换
+        graph_docs = await transformer.convert_to_graph_documents(documents)
+
+        # 输出结果
+        for idx, graph_doc in enumerate(graph_docs):
+            print(f"\n====== 文档 {idx + 1} ======")
+            print("原文：", graph_doc.source)
+            print("实体：")
+            for node in graph_doc.nodes:
+                print(f" - {node.id} ({node.type}): {node.properties}")
+            print("关系：")
+            for rel in graph_doc.relationships:
+                print(f" - {rel.source.id} -> {rel.target.id}: {rel.properties}")
+    asyncio.run(main())

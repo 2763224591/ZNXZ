@@ -32,7 +32,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: znxz-app:latest  # 添加这行指定镜像名
+    image: chat-app:latest  # 添加这行指定镜像名
     container_name: software-assistant-app
     environment:
       - NEO4J_URL=bolt://neo4j:7687

@@ -1,0 +1,14 @@
+neo4j:
+  url: "bolt://localhost:7687"
+  username: "neo4j"
+  password: "12345678"
+
+llm:
+  base_url: "https://api.suanli.cn/v1/"
+  api_key: "sk-2LGXN15u4M1uFiNlb7VF71wgJVhsRooBQwAbGabmBl0Ab3tK"
+  model_name: "Qwen3-32B"
+
+embedding:
+  base_url: "http://localhost:11434/api/embeddings"
+  api_key: "none"  #
+  model_name: "bge-m3"

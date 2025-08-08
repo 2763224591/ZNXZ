@@ -13,3 +13,6 @@ torch
 text2vec
 uvicorn
 tiktoken
+hdbscan
+httpx
+yaml

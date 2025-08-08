@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from langchain_community.document_loaders import (
     PyPDFLoader, TextLoader
 )
+from langchain.text_splitter import TokenTextSplitter
 from typing import List, Any, Optional
 import xml.etree.ElementTree as ET
 from langchain.docstore.document import Document
@@ -24,7 +25,7 @@ class DataProcessor(ABC):
         pass
 
     @abstractmethod
-    def load_documents(self, file_path: str) -> List[Any]:
+    def load_documents(self, file_path: str) -> List[Document]:
         """加载文档"""
         pass
 
@@ -32,11 +33,6 @@ class DataProcessor(ABC):
     def get_file_hash(self, file_path: str) -> str:
         """获取文件哈希值用于增量更新"""
         pass
-
-    @property
-    def custom_chunking(self) -> bool:
-        """是否已实现自定义分块"""
-        return False  # 默认未实现
 # ================================
 # 4. 数据处理工厂类
 # ================================
@@ -72,7 +68,7 @@ class PDFProcessor(DataProcessor):
         else:
             return False
 
-    def load_documents(self, file_path: str) -> List[Any]:
+    def load_documents(self, file_path: str) -> List[Document]:
         """加载并解析PDF文档内容"""
         print(f"开始处理PDF文档: {os.path.basename(file_path)}")
         try:
@@ -114,11 +110,6 @@ class PDFProcessor(DataProcessor):
         with open(file_path, 'rb') as f:
             return hashlib.md5(f.read()).hexdigest()
 
-    @property
-    def custom_chunking(self) -> bool:
-        """已实现自定义分块"""
-        return True
-
 class TextProcessor(DataProcessor):
     """文本文档处理器"""
     def can_process(self, file_path: str) -> bool:
@@ -129,11 +120,21 @@ class TextProcessor(DataProcessor):
         else:
             return False
 
-    def load_documents(self, file_path: str) -> List[Any]:
+    def load_documents(self, file_path: str) -> List[Document]:
+        """加载原文 + 分块，返回分块后的 List[Document]"""
         print(f"开始处理文本文档: {os.path.basename(file_path)}")
+
         loader = TextLoader(file_path, encoding='utf-8')
-        text= loader.load()
-        return text
+        raw_documents = loader.load()  # List[Document]
+        text_splitter = TokenTextSplitter(
+            chunk_size=1024,  # 单块最多 token 数
+            chunk_overlap=100  # 块之间保留多少 token 重叠，24 太小了，一般 50~100 更稳
+        )
+        # 分块
+        chunked_documents = text_splitter.split_documents(raw_documents)
+
+        print(f"已分块，生成 {len(chunked_documents)} 个分块")
+        return chunked_documents
 
     def get_file_hash(self, file_path: str) -> str:
         print(f"开始计算文本文档hash: {os.path.basename(file_path)}")
@@ -296,11 +297,6 @@ class WordProcessor(DataProcessor):
             print(f"开始计算docx文档hash: {os.path.basename(file_path)}")
             return hashlib.md5(f.read()).hexdigest()
 
-    @property
-    def custom_chunking(self) -> bool:
-        """已实现自定义分块"""
-        return True
-
 class XMLProcessor(DataProcessor):
     """
     专门处理UML流程模型XML的处理器
@@ -412,11 +408,6 @@ class XMLProcessor(DataProcessor):
         print(f"开始计算XML文档hash: {os.path.basename(file_path)}")
         with open(file_path, 'rb') as f:
             return hashlib.md5(f.read()).hexdigest()
-
-    @property
-    def custom_chunking(self) -> bool:
-        """已实现自定义分块"""
-        return True
 class JSONProcessor(DataProcessor):
     """JSON文档处理器"""
 
@@ -601,8 +592,3 @@ class JSONProcessor(DataProcessor):
         print(f"开始计算JSON文档hash: {os.path.basename(file_path)}")
         with open(file_path, 'rb') as f:
             return hashlib.md5(f.read()).hexdigest()
-
-    @property
-    def custom_chunking(self) -> bool:
-        """已实现自定义分块"""
-        return True
